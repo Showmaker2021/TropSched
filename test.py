@@ -97,6 +97,8 @@ def main(config):
     model_path = f'./train_results/{config.test_model}/FJSSP/models/checkpoint{config.epoch}.pth'
     model = Model(config).to(device)
     model.load_state_dict(torch.load(model_path, map_location=device))
+    if hasattr(model, 'set_tau'):
+        model.set_tau(config.tau_end)
     model.eval()
 
     test_problem = config.test_problem
@@ -132,6 +134,11 @@ def main(config):
 
     results = np.array(results)
     np.save(os.path.join(save_path, f'{test_size}.npy'), results)
+
+    csv_path = os.path.join(save_path, f'{test_size}.csv')
+    with open(csv_path, 'w', encoding='utf-8') as f:
+        f.write("variant,size,method,makespan,time\n")
+        f.write(f"{test_problem},{test_size},{config.test_model}_{mode_name},{results[:, 0].mean():.6f},{results[:, 1].mean():.6f}\n")
 
     print("testing results:")
     print(f"makespan({mode_name.lower()}): {results[:, 0].mean()}")

@@ -18,6 +18,11 @@ from SFEnv import MultiFJSSPEnv
 os.environ["CUDA_VISIBLE_DEVICES"] = configs.device_id
 device = torch.device(configs.device)
 
+def tau_at(it: int, total_updates: int, tau0: float, tau_end: float, frac: float) -> float:
+    p = min(it / max(frac * total_updates, 1.0), 1.0)
+    return float(tau0 * (tau_end / tau0) ** p)
+
+
 class LinearWarmup(LambdaLR):
     def __init__(self, optimizer, warmup_steps, training_steps, last_epoch=-1):
         def lr_lambda(cur_step):
@@ -146,6 +151,9 @@ class Trainer:
         for i_update in tqdm(range(self.max_updates), file=sys.stdout, desc="progress", colour='red'):
 
             ep_st = time.time()
+            cur_tau = tau_at(i_update, self.max_updates, self.config.tau0, self.config.tau_end, self.config.tau_frac)
+            if hasattr(self.model, 'set_tau'):
+                self.model.set_tau(cur_tau)
 
             # Task sampling for training
             if configs.flag_multi == True:
@@ -227,10 +235,11 @@ class Trainer:
             Training_score = replay_makespan.mean().item()
             train_score_list.append(Training_score)
 
+            grad_norm_val = 0.0
             if (i_update + 1) % self.accmulation_step == 0:
 
                 self.scaler.unscale_(self.optimizer)
-                torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0)
+                grad_norm_val = float(torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0))
                 self.scaler.step(self.optimizer)
                 self.scaler.update()
                 self.optimizer.zero_grad(set_to_none=True)
@@ -240,8 +249,8 @@ class Trainer:
             if (i_update + 1) % self.model_store_timestep == 0 or (i_update + 1) == self.max_updates:
                 self.save_model(i_update)
             tqdm.write(
-                'Episode {}\t makespan: {:.2f}\t Mean_loss: {:.8f},  training time: {:.2f}'.format(
-                    i_update + 1, Training_score, loss.item() * self.accmulation_step, ep_et - ep_st))
+                'Episode {}\t makespan: {:.2f}\t Mean_loss: {:.8f}\t tau: {:.4f}\t grad_norm: {:.4f}\t training time: {:.2f}'.format(
+                    i_update + 1, Training_score, loss.item() * self.accmulation_step, cur_tau, grad_norm_val, ep_et - ep_st))
 
             # Training score recording
             train_ms_log = np.array(train_score_list)

@@ -4,22 +4,50 @@ import torch.nn.functional as F
 
 from common_utils import graph_generator
 from model.attention_layer import MixedCrossAttention, EdgeUpdater, \
-    MultiheadSelfAttention_for_OP_withRoPE, MultiheadSelfAttention_for_MC
+    MultiheadSelfAttention_for_OP_withRoPE, MultiheadSelfAttention_for_MC, \
+    TropCrossAttention, TropSelfAttention_OP, TropSelfAttention_MC, lse_fp32
 from model.sub_layers import MLP, RMSNorm, SwiGLU
+
+
+class RationalTropHead(nn.Module):
+    """
+    Tropical rational decision head: u = lse_tau(W^+ + z) - lse_tau(W^- + z).
+    """
+    def __init__(self, in_dim: int, hidden_dim: int):
+        super().__init__()
+        self.W_pos = nn.Parameter(torch.randn(hidden_dim, in_dim) * 0.02)
+        self.b_pos = nn.Parameter(torch.zeros(hidden_dim))
+        self.W_neg = nn.Parameter(torch.randn(hidden_dim, in_dim) * 0.02)
+        self.b_neg = nn.Parameter(torch.zeros(hidden_dim))
+        self.out = nn.Linear(hidden_dim, 1)
+        self.register_buffer('tau', torch.tensor(1.0, dtype=torch.float32))
+
+    def set_tau(self, tau: float):
+        self.tau.fill_(float(tau))
+
+    def forward(self, z: torch.Tensor) -> torch.Tensor:
+        tau = self.tau.to(z.device).clamp_min(1e-6)
+        u_pos = lse_fp32(z.unsqueeze(-2) + self.W_pos, tau, dim=-1) + self.b_pos
+        u_neg = lse_fp32(z.unsqueeze(-2) + self.W_neg, tau, dim=-1) + self.b_neg
+        return self.out(u_pos - u_neg)
 
 
 class ScheduleFormerLayer(nn.Module):
     def __init__(self, config):
         super(ScheduleFormerLayer, self).__init__()
 
-        self.fea_j_input_dim = config.fea_j_input_dim
+        use_tsr = getattr(config, 'use_tsr', False)
+        self.fea_j_input_dim = 5 if (use_tsr and config.fea_j_input_dim == 2) else config.fea_j_input_dim
         self.fea_m_input_dim = config.fea_m_input_dim
-        self.fea_e_input_dim = config.fea_e_input_dim
+        self.fea_e_input_dim = 4 if (use_tsr and config.fea_e_input_dim == 3) else config.fea_e_input_dim
 
         self.num_layers = config.num_layer
         self.hidden_dim = config.hidden_dim
         self.num_head = config.multi_head
         self.dropout_prob = config.dropout_prob
+        self.attn_type = getattr(config, 'attn_type', 'softmax')
+        self.polarity = getattr(config, 'polarity', 'both')
+        self.bias_type = getattr(config, 'bias_type', 'chain')
 
         self.op_self_attention_blocks = torch.nn.ModuleList()
         self.mc_self_attention_blocks = torch.nn.ModuleList()
@@ -29,22 +57,44 @@ class ScheduleFormerLayer(nn.Module):
         self.Projection_M = torch.nn.Linear(self.fea_m_input_dim, self.hidden_dim)
         self.Projection_E = nn.Linear(self.fea_e_input_dim, self.hidden_dim)
 
+        use_trop = self.attn_type in ('tda', 'mhta')
         for _ in range(self.num_layers):
-            self.op_self_attention_blocks.append(
-                MultiheadSelfAttention_for_OP_withRoPE(self.hidden_dim, self.num_head, self.dropout_prob))
+            if use_trop:
+                self.op_self_attention_blocks.append(
+                    TropSelfAttention_OP(self.hidden_dim, self.num_head, self.dropout_prob,
+                                         bias_type=self.bias_type))
+            else:
+                self.op_self_attention_blocks.append(
+                    MultiheadSelfAttention_for_OP_withRoPE(self.hidden_dim, self.num_head, self.dropout_prob))
 
         for _ in range(self.num_layers):
-            self.mc_self_attention_blocks.append(
-                MultiheadSelfAttention_for_MC(self.hidden_dim, self.num_head, self.dropout_prob))
+            if use_trop:
+                self.mc_self_attention_blocks.append(
+                    TropSelfAttention_MC(self.hidden_dim, self.num_head, self.dropout_prob,
+                                         polarity=self.polarity))
+            else:
+                self.mc_self_attention_blocks.append(
+                    MultiheadSelfAttention_for_MC(self.hidden_dim, self.num_head, self.dropout_prob))
 
         for _ in range(self.num_layers):
-            self.Cross_attention_blocks.append(MixedCrossAttention(
-                d_op=self.hidden_dim,
-                d_mch=self.hidden_dim,
-                d_edge=self.hidden_dim,
-                d_hidden=self.hidden_dim,
-                heads=self.num_head,
-                dropout=self.dropout_prob))
+            if use_trop:
+                self.Cross_attention_blocks.append(TropCrossAttention(
+                    d_op=self.hidden_dim,
+                    d_mch=self.hidden_dim,
+                    d_edge=self.hidden_dim,
+                    d_hidden=self.hidden_dim,
+                    heads=self.num_head,
+                    dropout=self.dropout_prob,
+                    polarity=self.polarity,
+                    mhta_mode=(self.attn_type == 'mhta')))
+            else:
+                self.Cross_attention_blocks.append(MixedCrossAttention(
+                    d_op=self.hidden_dim,
+                    d_mch=self.hidden_dim,
+                    d_edge=self.hidden_dim,
+                    d_hidden=self.hidden_dim,
+                    heads=self.num_head,
+                    dropout=self.dropout_prob))
 
         self.edge_updaters = nn.ModuleList([EdgeUpdater(self.hidden_dim) for _ in range(self.num_layers)])
 
@@ -86,6 +136,7 @@ class ScheduleFormerLayer(nn.Module):
         J = n_jobs
         O = int(fea_j.size(1) / J)
 
+        raw_fea_j = fea_j
         fea_j = self.Projection_O(fea_j)
         fea_m = self.Projection_M(fea_m)
         fea_e = self.Projection_E(fea_all_pairs)
@@ -117,7 +168,12 @@ class ScheduleFormerLayer(nn.Module):
             fea_m = fea_m + self.SwiGLU_mc1[layer](self.RMSNorm_mc1[layer](fea_m))
 
             ######## Self-Attention Blocks
-            fea_j = fea_j + self.op_self_attention_blocks[layer](self.RMSNorm_self_op[layer](fea_j), op_full_mask)
+            if self.attn_type in ('tda', 'mhta'):
+                fea_j = fea_j + self.op_self_attention_blocks[layer](
+                    self.RMSNorm_self_op[layer](fea_j), op_full_mask, raw_fea_j=raw_fea_j)
+            else:
+                fea_j = fea_j + self.op_self_attention_blocks[layer](
+                    self.RMSNorm_self_op[layer](fea_j), op_full_mask)
             fea_m = fea_m + self.mc_self_attention_blocks[layer](self.RMSNorm_self_mc[layer](fea_m), mc_full_mask)
 
             fea_j = fea_j + self.SwiGLU_op[layer](self.RMSNorm_op[layer](fea_j))
@@ -132,8 +188,9 @@ class ScheduleFormer(nn.Module):
         super(ScheduleFormer, self).__init__()
         device = torch.device(config.device)
         self.hidden_dim = config.hidden_dim
+        use_tsr = getattr(config, 'use_tsr', False)
         # raw dimension of the op-machine pair features
-        self.pair_input_dim = config.fea_e_input_dim
+        self.pair_input_dim = 4 if (use_tsr and config.fea_e_input_dim == 3) else config.fea_e_input_dim
 
         self.feature_exact = ScheduleFormerLayer(config).to(device)
         self.proj_pair = nn.Linear(self.pair_input_dim, self.hidden_dim)
@@ -141,8 +198,26 @@ class ScheduleFormer(nn.Module):
         self.op_norm = RMSNorm(self.hidden_dim)
         self.mc_norm = RMSNorm(self.hidden_dim)
 
-        self.actor = MLP(config.num_mlp_layers_actor, self.hidden_dim * 2 + self.pair_input_dim,
-                         config.hidden_dim_actor, 1).to(device)
+        self.head_type = getattr(config, 'head_type', 'mlp')
+        actor_in_dim = self.hidden_dim * 2 + self.pair_input_dim
+        if self.head_type == 'rational':
+            self.actor = RationalTropHead(actor_in_dim, config.hidden_dim_actor).to(device)
+        else:
+            self.actor = MLP(config.num_mlp_layers_actor, actor_in_dim,
+                             config.hidden_dim_actor, 1).to(device)
+
+    def set_tau(self, tau: float):
+        for blk in self.feature_exact.Cross_attention_blocks:
+            if hasattr(blk, 'set_tau'):
+                blk.set_tau(tau)
+        for blk in self.feature_exact.op_self_attention_blocks:
+            if hasattr(blk, 'set_tau'):
+                blk.set_tau(tau)
+        for blk in self.feature_exact.mc_self_attention_blocks:
+            if hasattr(blk, 'set_tau'):
+                blk.set_tau(tau)
+        if hasattr(self.actor, 'set_tau'):
+            self.actor.set_tau(tau)
 
     def forward(self, fea_j, op_full_mask, mc_full_mask, op_mc_relation, fea_all_pairs,
                 candidate, fea_m, dynamic_pair_mask, fea_pairs):

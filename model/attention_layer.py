@@ -17,7 +17,7 @@ from torch_geometric.typing import (
     PairTensor,
     SparseTensor,
 )
-from torch_geometric.utils import softmax
+from torch_geometric.utils import softmax, scatter
 
 if typing.TYPE_CHECKING:
     from typing import overload
@@ -444,3 +444,354 @@ class TransformerConv2(MessagePassing):
     def __repr__(self) -> str:
         return (f'{self.__class__.__name__}({self.in_channels}, '
                 f'{self.out_channels}, heads={self.heads})')
+
+
+# ==============================================================================
+# TropicalSched: Soft-Tropical Disjunctive Attention (TDA) & MHTA Baseline
+# ==============================================================================
+
+def make_head_polarity(heads: int, polarity_mode: str = 'both') -> torch.Tensor:
+    """Return [H] tensor with +1 (max-plus) or -1 (min-plus)."""
+    if polarity_mode == 'max':
+        return torch.ones(heads, dtype=torch.float32)
+    half = heads // 2
+    pol = torch.ones(heads, dtype=torch.float32)
+    pol[half:] = -1.0
+    return pol
+
+
+def make_head_tau_mult(heads: int) -> torch.Tensor:
+    """Return [H] per-head temperature multipliers cycling through [0.5, 1, 2, 4]."""
+    base = [0.5, 1.0, 2.0, 4.0]
+    return torch.tensor([base[i % len(base)] for i in range(heads)], dtype=torch.float32)
+
+
+def lse_fp32(x: Tensor, tau: Tensor, dim: int) -> Tensor:
+    """
+    Numerically stable soft-max: tau * logsumexp(x / tau, dim=dim),
+    forced to float32 with autocast disabled to prevent fp16 overflow at small tau.
+    """
+    orig_dtype = x.dtype
+    with torch.amp.autocast(device_type=x.device.type, enabled=False):
+        x32 = x.float()
+        tau32 = tau.float().clamp_min(1e-6)
+        out32 = (tau32 * torch.logsumexp(x32 / tau32, dim=dim, keepdim=True)).squeeze(dim)
+    return out32.to(orig_dtype)
+
+
+def scatter_lse(src: Tensor, index: Tensor, dim_size: int, tau: Tensor) -> Tensor:
+    """
+    Sparse soft-max aggregation over destination index [E]:
+        src: [E, H, dh], index: [E], tau: [1, H, 1]
+    Nodes with zero incoming edges return 0.
+    """
+    orig_dtype = src.dtype
+    with torch.amp.autocast(device_type=src.device.type, enabled=False):
+        src32 = src.float()
+        tau32 = tau.float().clamp_min(1e-6)
+        m = scatter(src32, index, dim=0, dim_size=dim_size, reduce='max')  # [N, H, dh]
+        z = torch.exp((src32 - m[index]) / tau32)
+        s = scatter(z, index, dim=0, dim_size=dim_size, reduce='sum')
+        out32 = m + tau32 * torch.log(s.clamp_min(1e-30))
+        ones = torch.ones((index.size(0),), dtype=torch.float32, device=src.device)
+        cnt = scatter(ones, index, dim=0, dim_size=dim_size, reduce='sum')
+        out32 = torch.where(cnt[:, None, None] > 0, out32, torch.zeros_like(out32))
+    return out32.to(orig_dtype)
+
+
+class TropConv(MessagePassing):
+    """
+    Bipolar soft-tropical graph convolution with edge features entering additively
+    (tropical multiplication), matching TransformerConv2's (x, edge_index, edge_attr) signature.
+    """
+    def __init__(
+        self,
+        in_channels: Union[int, Tuple[int, int]],
+        out_channels: int,
+        heads: int = 8,
+        edge_dim: Optional[int] = None,
+        polarity: str = 'both',
+        mhta_mode: bool = False,
+        **kwargs,
+    ):
+        kwargs.setdefault('aggr', 'add')
+        super().__init__(node_dim=0, **kwargs)
+        self.in_channels = in_channels
+        self.out_channels = out_channels
+        self.heads = heads
+        self.edge_dim = edge_dim
+        self.mhta_mode = mhta_mode
+
+        if isinstance(in_channels, int):
+            in_channels = (in_channels, in_channels)
+
+        self.lin_key = Linear(in_channels[0], heads * out_channels)
+        self.lin_query = Linear(in_channels[1], heads * out_channels)
+        self.lin_value = Linear(in_channels[0], heads * out_channels)
+
+        if edge_dim is not None:
+            self.lin_edge_k = Linear(edge_dim, heads * out_channels, bias=False)
+            self.lin_edge_v = Linear(edge_dim, heads * out_channels, bias=False)
+            self.norm = RMSNorm(edge_dim)
+        else:
+            self.lin_edge_k = None
+            self.lin_edge_v = None
+            self.norm = None
+
+        pol = make_head_polarity(heads, 'max' if mhta_mode else polarity)
+        self.register_buffer('pol', pol.view(1, heads, 1))
+        self.register_buffer('tau_mult', make_head_tau_mult(heads).view(1, heads, 1))
+        self.register_buffer('base_tau', torch.tensor(1.0, dtype=torch.float32))
+        self.last_entropy = None
+
+    def set_tau(self, tau: float):
+        self.base_tau.fill_(float(tau))
+
+    def _effective_tau(self, device: torch.device) -> Tensor:
+        return (self.base_tau.to(device) * self.tau_mult.to(device)).clamp_min(1e-6)
+
+    def forward(
+        self,
+        x: Union[Tensor, PairTensor],
+        edge_index: Adj,
+        edge_attr: OptTensor = None,
+    ) -> Tensor:
+        H, C = self.heads, self.out_channels
+        if isinstance(x, Tensor):
+            x = (x, x)
+        x_src, x_dst = x
+        num_dst = x_dst.size(0)
+
+        if isinstance(edge_index, SparseTensor):
+            row, col, _ = edge_index.coo()
+            src_idx, dst_idx = row, col
+        else:
+            src_idx, dst_idx = edge_index[0], edge_index[1]
+
+        if src_idx.numel() == 0:
+            return torch.zeros((num_dst, H * C), dtype=x_dst.dtype, device=x_dst.device)
+
+        q = self.lin_query(x_dst)[dst_idx].view(-1, H, C)
+        k = self.lin_key(x_src)[src_idx].view(-1, H, C)
+        v = self.lin_value(x_src)[src_idx].view(-1, H, C)
+
+        if edge_attr is not None and self.lin_edge_k is not None:
+            e = self.norm(edge_attr)
+            k = k + self.lin_edge_k(e).view(-1, H, C)
+            v = v + self.lin_edge_v(e).view(-1, H, C)
+
+        tau = self._effective_tau(x_dst.device)
+        if self.mhta_mode:
+            # Hashemi et al. MHTA adaptation: positive mapping + Hilbert projective score
+            q_pos = torch.log(F.softplus(q).clamp_min(1e-6))
+            k_pos = torch.log(F.softplus(k).clamp_min(1e-6))
+            diff = q_pos - k_pos
+            d_hilbert = diff.max(dim=-1).values - diff.min(dim=-1).values
+            s = (-d_hilbert).unsqueeze(-1)  # [E, H, 1]
+        else:
+            s = lse_fp32(q + k, tau, dim=-1).unsqueeze(-1)  # [E, H, 1]
+
+        z = s + v  # [E, H, C]
+        pol = self.pol.to(z.device)
+        o = pol * scatter_lse(pol * z, dst_idx, num_dst, tau)
+        return o.reshape(num_dst, H * C)
+
+
+class TropCrossAttention(nn.Module):
+    """
+    Drop-in replacement for MixedCrossAttention using HeteroConv(TropConv) + self.mix.
+    """
+    def __init__(self, d_op, d_mch, d_edge, d_hidden, heads=8, dropout=0.0,
+                 polarity='both', mhta_mode=False):
+        super().__init__()
+        assert d_hidden % heads == 0
+        self.d_hidden = d_hidden
+        self.per_head = d_hidden // heads
+
+        self.proj = nn.ModuleDict({
+            'op': nn.Linear(d_op, d_hidden),
+            'mch': nn.Linear(d_mch, d_hidden),
+        })
+
+        self.CrossAttn = HeteroConv({
+            ('op', 'assign', 'mch'): TropConv(
+                in_channels=(d_hidden, d_hidden),
+                out_channels=self.per_head,
+                heads=heads,
+                edge_dim=d_edge,
+                polarity=polarity,
+                mhta_mode=mhta_mode,
+            ),
+            ('mch', 'recruit', 'op'): TropConv(
+                in_channels=(d_hidden, d_hidden),
+                out_channels=self.per_head,
+                heads=heads,
+                edge_dim=d_edge,
+                polarity=polarity,
+                mhta_mode=mhta_mode,
+            ),
+        }, aggr='sum')
+
+        self.mix = nn.ModuleDict({
+            'op': nn.Linear(d_hidden, d_hidden),
+            'mch': nn.Linear(d_hidden, d_hidden),
+        })
+
+    def set_tau(self, tau: float):
+        for conv in self.CrossAttn.convs.values():
+            conv.set_tau(tau)
+
+    def forward(self, hetero_batch: Batch):
+        x_dict = {'op': hetero_batch['op'].x, 'mch': hetero_batch['mch'].x}
+        edge_attr_dict = {
+            et: getattr(hetero_batch[et], 'edge_attr', None)
+            for et in [('op', 'assign', 'mch'), ('mch', 'recruit', 'op')]
+        }
+        out = self.CrossAttn(x_dict, hetero_batch.edge_index_dict, edge_attr_dict=edge_attr_dict)
+        out_op = self.mix['op'](out.get('op', torch.zeros_like(x_dict['op'])))
+        out_mch = self.mix['mch'](out.get('mch', torch.zeros_like(x_dict['mch'])))
+        return out_op, out_mch
+
+
+class TropSelfAttention_OP(nn.Module):
+    """
+    Soft-tropical self-attention for G_O2O (max-plus polarity=+1) with optional
+    relational bias: 'chain', 'rope', 'hilbert', or 'none'.
+    """
+    def __init__(self, d_model: int, num_heads: int, dropout: float = 0.0,
+                 bias_type: str = 'chain', rope_base: float = 10000.0):
+        super().__init__()
+        assert d_model % num_heads == 0
+        self.d_model = d_model
+        self.num_heads = num_heads
+        self.d_k = d_model // num_heads
+        self.bias_type = bias_type
+
+        self.W_q = nn.Linear(d_model, d_model)
+        self.W_k = nn.Linear(d_model, d_model)
+        self.W_v = nn.Linear(d_model, d_model)
+        self.W_o = nn.Linear(d_model, d_model)
+
+        self.register_buffer('tau_mult', make_head_tau_mult(num_heads).view(1, num_heads, 1))
+        self.register_buffer('base_tau', torch.tensor(1.0, dtype=torch.float32))
+
+        if bias_type == 'rope':
+            assert self.d_k % 2 == 0
+            inv_freq = 1.0 / (rope_base ** (torch.arange(0, self.d_k, 2).float() / self.d_k))
+            self.register_buffer("inv_freq", inv_freq)
+        elif bias_type == 'chain':
+            # MLP over [normalized_step_cost_dist, slack_i, slack_j] -> [num_heads]
+            self.chain_mlp = nn.Sequential(
+                nn.Linear(3, 32),
+                nn.SiLU(),
+                nn.Linear(32, num_heads),
+            )
+        elif bias_type == 'hilbert':
+            self.hilbert_scale = nn.Parameter(torch.ones(1, num_heads, 1, 1))
+
+    def set_tau(self, tau: float):
+        self.base_tau.fill_(float(tau))
+
+    def _apply_rope(self, Q: Tensor, K: Tensor) -> Tuple[Tensor, Tensor]:
+        BJ, h, O, d_k = Q.shape
+        pos = torch.arange(O, device=Q.device, dtype=torch.float32)
+        freqs = torch.einsum("i,j->ij", pos, self.inv_freq)
+        cos = freqs.cos()[None, None, :, :]
+        sin = freqs.sin()[None, None, :, :]
+        q1, q2 = Q[..., 0::2], Q[..., 1::2]
+        k1, k2 = K[..., 0::2], K[..., 1::2]
+        Q_rot = torch.stack([q1 * cos - q2 * sin, q2 * cos + q1 * sin], dim=-1).reshape(BJ, h, O, d_k)
+        K_rot = torch.stack([k1 * cos - k2 * sin, k2 * cos + k1 * sin], dim=-1).reshape(BJ, h, O, d_k)
+        return Q_rot, K_rot
+
+    def forward(self, op_feature: Tensor, deleted_op_nodes: Tensor,
+                raw_fea_j: OptTensor = None) -> Tensor:
+        B, J, O, d = op_feature.shape
+        BJ = B * J
+        del_mask = deleted_op_nodes.bool().view(B, J, O).reshape(BJ, O)
+        x = op_feature.reshape(BJ, O, d)
+
+        Q = self.W_q(x).view(BJ, O, self.num_heads, self.d_k).transpose(1, 2)
+        K = self.W_k(x).view(BJ, O, self.num_heads, self.d_k).transpose(1, 2)
+        V = self.W_v(x).view(BJ, O, self.num_heads, self.d_k).transpose(1, 2)
+
+        if self.bias_type == 'rope':
+            Q, K = self._apply_rope(Q, K)
+
+        tau = (self.base_tau.to(x.device) * self.tau_mult.to(x.device)).clamp_min(1e-6)
+        tau_s = tau.view(1, self.num_heads, 1, 1)  # [1, H, 1, 1]
+
+        # Tropical score: LSE_tau(q_i + k_j) -> [BJ, H, O, O]
+        s = lse_fp32(Q[:, :, :, None, :] + K[:, :, None, :, :], tau_s.unsqueeze(-1), dim=-1)
+
+        if self.bias_type == 'chain' and raw_fea_j is not None and raw_fea_j.size(-1) >= 5:
+            # raw_fea_j: [B, J*O, 5] -> r_rel at idx 2, slack_rel at idx 4
+            rf = raw_fea_j.view(BJ, O, -1)
+            r_rel = rf[:, :, 2]      # [BJ, O]
+            slack = rf[:, :, 4]      # [BJ, O]
+            dist = r_rel[:, None, :] - r_rel[:, :, None]  # [BJ, O, O]
+            si = slack[:, :, None].expand(BJ, O, O)
+            sj = slack[:, None, :].expand(BJ, O, O)
+            b_in = torch.stack([dist, si, sj], dim=-1)    # [BJ, O, O, 3]
+            bias = self.chain_mlp(b_in).permute(0, 3, 1, 2)  # [BJ, H, O, O]
+            s = s + bias
+        elif self.bias_type == 'hilbert':
+            diff = Q[:, :, :, None, :] - K[:, :, None, :, :]
+            d_trop = diff.max(dim=-1).values - diff.min(dim=-1).values
+            s = s - self.hilbert_scale.abs() * d_trop
+
+        base = (~del_mask).unsqueeze(1).expand(BJ, O, O)
+        self_mask = torch.eye(O, dtype=torch.bool, device=x.device).unsqueeze(0).expand(BJ, O, O)
+        allowed = base | self_mask  # [BJ, O, O], at least self-loop is True
+
+        z = s.unsqueeze(-1) + V[:, :, None, :, :]  # [BJ, H, O, O, dh]
+        z = z.masked_fill(~allowed[:, None, :, :, None], float('-inf'))
+        out = lse_fp32(z, tau_s.unsqueeze(-1), dim=3)  # [BJ, H, O, dh]
+        out = torch.where(torch.isfinite(out), out, torch.zeros_like(out))
+        out = out.transpose(1, 2).contiguous().view(BJ, O, d)
+        return self.W_o(out).view(B, J, O, d)
+
+
+class TropSelfAttention_MC(nn.Module):
+    """
+    Bipolar soft-tropical self-attention for G_M2M (no positional bias).
+    """
+    def __init__(self, d_model: int, n_heads: int, dropout: float = 0.0, polarity: str = 'both'):
+        super().__init__()
+        assert d_model % n_heads == 0
+        self.n_heads = n_heads
+        self.d_head = d_model // n_heads
+
+        self.W_q = nn.Linear(d_model, d_model, bias=False)
+        self.W_k = nn.Linear(d_model, d_model, bias=False)
+        self.W_v = nn.Linear(d_model, d_model, bias=False)
+        self.W_o = nn.Linear(d_model, d_model, bias=False)
+
+        pol = make_head_polarity(n_heads, polarity)
+        self.register_buffer('pol', pol.view(1, n_heads, 1, 1, 1))
+        self.register_buffer('tau_mult', make_head_tau_mult(n_heads).view(1, n_heads, 1, 1))
+        self.register_buffer('base_tau', torch.tensor(1.0, dtype=torch.float32))
+
+    def set_tau(self, tau: float):
+        self.base_tau.fill_(float(tau))
+
+    def forward(self, fea_m: Tensor, mc_mask: Tensor) -> Tensor:
+        B, M, d = fea_m.shape
+        device = fea_m.device
+        eye = torch.eye(M, dtype=torch.bool, device=device).unsqueeze(0)
+        allowed = (mc_mask.unsqueeze(-1) & mc_mask.unsqueeze(-2)) | eye  # [B, M, M]
+
+        Q = self.W_q(fea_m).view(B, M, self.n_heads, self.d_head).permute(0, 2, 1, 3).contiguous()
+        K = self.W_k(fea_m).view(B, M, self.n_heads, self.d_head).permute(0, 2, 1, 3).contiguous()
+        V = self.W_v(fea_m).view(B, M, self.n_heads, self.d_head).permute(0, 2, 1, 3).contiguous()
+
+        tau = (self.base_tau.to(device) * self.tau_mult.to(device)).clamp_min(1e-6)
+        s = lse_fp32(Q[:, :, :, None, :] + K[:, :, None, :, :], tau.unsqueeze(-1), dim=-1)  # [B, H, M, M]
+
+        pol = self.pol.to(device)
+        z = pol * (s.unsqueeze(-1) + V[:, :, None, :, :])
+        z = z.masked_fill(~allowed[:, None, :, :, None], float('-inf'))
+        o = pol.squeeze(-1) * lse_fp32(z, tau.unsqueeze(-1), dim=3)  # [B, H, M, dh]
+        o = torch.where(torch.isfinite(o), o, torch.zeros_like(o))
+        o = o.permute(0, 2, 1, 3).contiguous().view(B, M, d)
+        return self.W_o(o)

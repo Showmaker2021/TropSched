@@ -1,0 +1,9 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+train_results/
+test_results/
+data/
+.vscode/
+.idea/

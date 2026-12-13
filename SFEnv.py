@@ -53,9 +53,13 @@ class EnvState:
 
 
 class MultiFJSSPEnv:
-    def __init__(self, n_j, n_m):
+    def __init__(self, n_j, n_m, use_tsr=None, use_lag=None, rule_eq12=None, rule_eq13=None):
         self.number_of_jobs = n_j
         self.number_of_machines = n_m
+        self.use_tsr = configs.use_tsr if use_tsr is None else use_tsr
+        self.use_lag = configs.lag if use_lag is None else use_lag
+        self.rule_eq12 = configs.rule_eq12 if rule_eq12 is None else rule_eq12
+        self.rule_eq13 = configs.rule_eq13 if rule_eq13 is None else rule_eq13
         self.state = EnvState()
 
     def set_static_properties(self):
@@ -63,7 +67,7 @@ class MultiFJSSPEnv:
         self.op_idx = np.arange(self.number_of_ops)[np.newaxis, :]
 
     def set_initial_data(self, job_length_list, op_pt_list, ready_time_list, trans_time_list,
-                         setup_time_list, maint_k_list, maint_time_list):
+                         setup_time_list, maint_k_list, maint_time_list, lag_list=None):
 
         self.number_of_envs = len(job_length_list)
         self.job_length = np.array(job_length_list)
@@ -116,6 +120,31 @@ class MultiFJSSPEnv:
 
         self.op_mean_pt = np.mean(self.op_pt, axis=2).data
         self.op_min_pt = np.min(self.op_pt, axis=-1).data
+
+        # Precompute static TSR quantities on true (unnormalized) values
+        self.true_op_min_pt = np.min(
+            ma.array(self.true_op_pt, mask=self.reverse_process_relation), axis=-1
+        ).data
+        if lag_list is not None and self.use_lag:
+            self.true_lag = np.array(lag_list, dtype=float)
+        else:
+            self.true_lag = np.zeros((self.number_of_envs, self.number_of_ops), dtype=float)
+        self.true_step_cost = self.true_op_min_pt + self.true_lag
+        self.op_to_job = np.array([
+            np.repeat(np.arange(self.number_of_jobs), repeats=self.job_length[k])
+            for k in range(self.number_of_envs)
+        ])
+        self.true_suffix_after = np.zeros((self.number_of_envs, self.number_of_ops), dtype=float)
+        self.true_suffix_from = np.zeros((self.number_of_envs, self.number_of_ops), dtype=float)
+        for e in range(self.number_of_envs):
+            for j in range(self.number_of_jobs):
+                s = self.job_first_op_id[e, j]
+                t = self.job_last_op_id[e, j] + 1
+                seg = self.true_step_cost[e, s:t]
+                rev = np.cumsum(seg[::-1])[::-1]
+                self.true_suffix_from[e, s:t] = rev
+                self.true_suffix_after[e, s:t] = rev - seg
+        self.true_q = self.true_suffix_after + self.true_lag
 
         # job remaining number of operations
         self.op_match_job_left_op_nums = np.array([np.repeat(self.job_length[k],
@@ -178,6 +207,8 @@ class MultiFJSSPEnv:
         self.job_last_mch = np.full((self.number_of_envs, self.number_of_jobs), -1, dtype=int)
         self.mch_last_op = np.full((self.number_of_envs, self.number_of_machines), -1, dtype=int)
         self.mch_ops_since_maint = np.zeros((self.number_of_envs, self.number_of_machines), dtype=int)
+        self.last_mch_maint_added = np.zeros((self.number_of_envs, self.number_of_machines), dtype=float)
+        self.true_last_mch_maint_added = np.zeros((self.number_of_envs, self.number_of_machines), dtype=float)
 
         # earliest start time of each (candidate, machine) pair, [E, J, M]
         candidateFT_for_compare = np.expand_dims(self.candidate_free_time, axis=2)  # [E, J, 1]
@@ -286,12 +317,24 @@ class MultiFJSSPEnv:
 
         # start time = max(job arrives after transport, machine ready after setup)
         norm_job_ready = self.candidate_free_time[self.env_idxs, chosen_job] + norm_tt
-        norm_mch_ready = self.mch_free_time[self.env_idxs, chosen_mch] + norm_st
-        chosen_op_st = np.maximum(norm_job_ready, norm_mch_ready)
-
         true_job_ready = self.true_candidate_free_time[self.env_idxs, chosen_job] + true_tt
-        true_mch_ready = self.true_mch_free_time[self.env_idxs, chosen_mch] + true_st
-        true_chosen_op_st = np.maximum(true_job_ready, true_mch_ready)
+        if self.rule_eq12:
+            norm_mch_base = self.mch_free_time[self.env_idxs, chosen_mch]
+            true_mch_base = self.true_mch_free_time[self.env_idxs, chosen_mch]
+            chosen_op_st = np.maximum(norm_job_ready, norm_mch_base) + norm_st
+            true_chosen_op_st = np.maximum(true_job_ready, true_mch_base) + true_st
+        elif self.rule_eq13:
+            norm_pending = self.last_mch_maint_added[self.env_idxs, chosen_mch]
+            true_pending = self.true_last_mch_maint_added[self.env_idxs, chosen_mch]
+            norm_mch_base = self.mch_free_time[self.env_idxs, chosen_mch] - norm_pending
+            true_mch_base = self.true_mch_free_time[self.env_idxs, chosen_mch] - true_pending
+            chosen_op_st = np.maximum(norm_job_ready, norm_mch_base + np.maximum(norm_pending, norm_st))
+            true_chosen_op_st = np.maximum(true_job_ready, true_mch_base + np.maximum(true_pending, true_st))
+        else:
+            norm_mch_ready = self.mch_free_time[self.env_idxs, chosen_mch] + norm_st
+            chosen_op_st = np.maximum(norm_job_ready, norm_mch_ready)
+            true_mch_ready = self.true_mch_free_time[self.env_idxs, chosen_mch] + true_st
+            true_chosen_op_st = np.maximum(true_job_ready, true_mch_ready)
 
         # update candidate
         candidate_add_flag = (chosen_op != self.job_last_op_id[self.env_idxs, chosen_job])
@@ -301,17 +344,27 @@ class MultiFJSSPEnv:
         # --- Update Completion Times ---
         self.op_ct[self.env_idxs, chosen_op] = chosen_op_st + self.op_pt[
             self.env_idxs, chosen_op, chosen_mch]
-        self.candidate_free_time[self.env_idxs, chosen_job] = self.op_ct[self.env_idxs, chosen_op]
-        self.mch_free_time[self.env_idxs, chosen_mch] = self.op_ct[self.env_idxs, chosen_op]
-
         self.true_op_ct[self.env_idxs, chosen_op] = true_chosen_op_st + self.true_op_pt[
             self.env_idxs, chosen_op, chosen_mch]
-        self.true_candidate_free_time[self.env_idxs, chosen_job] = self.true_op_ct[
-            self.env_idxs, chosen_op]
+        if self.use_lag:
+            lag_step = self.true_lag[self.env_idxs, chosen_op]
+            self.candidate_free_time[self.env_idxs, chosen_job] = (
+                self.op_ct[self.env_idxs, chosen_op] + lag_step / self.pt_upper_bound
+            )
+            self.true_candidate_free_time[self.env_idxs, chosen_job] = (
+                self.true_op_ct[self.env_idxs, chosen_op] + lag_step
+            )
+        else:
+            self.candidate_free_time[self.env_idxs, chosen_job] = self.op_ct[self.env_idxs, chosen_op]
+            self.true_candidate_free_time[self.env_idxs, chosen_job] = self.true_op_ct[
+                self.env_idxs, chosen_op]
+        self.mch_free_time[self.env_idxs, chosen_mch] = self.op_ct[self.env_idxs, chosen_op]
         self.true_mch_free_time[self.env_idxs, chosen_mch] = self.true_op_ct[
             self.env_idxs, chosen_op]
 
         # --- Maintenance: a machine is serviced after every k operations ---
+        self.last_mch_maint_added[self.env_idxs, chosen_mch] = 0.0
+        self.true_last_mch_maint_added[self.env_idxs, chosen_mch] = 0.0
         self.mch_ops_since_maint[self.env_idxs, chosen_mch] += 1
         due_mask = self._maintenance_due_mask(self.env_idxs, chosen_mch)
         if due_mask.any():
@@ -320,6 +373,8 @@ class MultiFJSSPEnv:
 
             self.mch_free_time[env_idx_due, mch_due] += self.maint_time[env_idx_due, mch_due]
             self.true_mch_free_time[env_idx_due, mch_due] += self.true_maint_time[env_idx_due, mch_due]
+            self.last_mch_maint_added[env_idx_due, mch_due] = self.maint_time[env_idx_due, mch_due]
+            self.true_last_mch_maint_added[env_idx_due, mch_due] = self.true_maint_time[env_idx_due, mch_due]
 
             # the machine starts a new maintenance cycle
             self.mch_ops_since_maint[env_idx_due, mch_due] = 0
@@ -346,8 +401,19 @@ class MultiFJSSPEnv:
         tt_pairs = self._get_trans_time_pairs(normalized=True)  # [E, J, M]
         st_pairs = self._get_setup_time_pairs(normalized=True)  # [E, J, M]
 
-        self.pair_free_after_const_time = np.maximum(candidateFT_for_compare + tt_pairs,
-                                                     mchFT_for_compare + st_pairs)
+        if self.rule_eq12:
+            self.pair_free_after_const_time = np.maximum(
+                candidateFT_for_compare + tt_pairs, mchFT_for_compare
+            ) + st_pairs
+        elif self.rule_eq13:
+            pend = np.expand_dims(self.last_mch_maint_added, axis=1)
+            self.pair_free_after_const_time = np.maximum(
+                candidateFT_for_compare + tt_pairs,
+                (mchFT_for_compare - pend) + np.maximum(pend, st_pairs),
+            )
+        else:
+            self.pair_free_after_const_time = np.maximum(candidateFT_for_compare + tt_pairs,
+                                                         mchFT_for_compare + st_pairs)
         self.pair_free_time = np.maximum(candidateFT_for_compare, mchFT_for_compare)
 
         schedule_matrix = ma.array(self.pair_free_time, mask=self.candidate_process_relation)
@@ -405,13 +471,57 @@ class MultiFJSSPEnv:
     def done(self):
         return np.ones(self.number_of_envs) * (self.step_count >= self.number_of_ops)
 
+    def compute_tsr_quantities(self):
+        """
+        Compute exact closed-form TSR quantities (LB0, head r, tail q, job/op slack)
+        on unnormalized true_* arrays, then anchor by true_T_t and normalize by pt_upper_bound.
+        """
+        E = self.number_of_envs
+        env_idx = np.arange(E)[:, None]
+
+        r0_cand = self.true_candidate_free_time  # [E, J]
+        cand_rem_work = self.true_suffix_from[env_idx, self.candidate]  # [E, J]
+        job_lb0 = np.where(self.mask, r0_cand, r0_cand + cand_rem_work)  # [E, J]
+
+        max_completed_c = np.max(self.true_op_ct, axis=1)  # [E]
+        unfinished_max = np.max(
+            np.where(self.mask, -np.inf, job_lb0), axis=1
+        )  # [E], -inf when all jobs finished
+        self.true_LB0 = np.maximum(max_completed_c, unfinished_max)  # [E]
+
+        self.true_slack_job = np.where(self.mask, 0.0, self.true_LB0[:, None] - job_lb0)  # [E, J]
+
+        op_job_lb0 = np.take_along_axis(job_lb0, self.op_to_job, axis=1)  # [E, N]
+        op_slack = np.take_along_axis(self.true_slack_job, self.op_to_job, axis=1)  # [E, N]
+
+        # Exact identity for unscheduled ops k >= cand: job_lb0 = r_k + min_pt_k + q_k
+        true_r = op_job_lb0 - self.true_op_min_pt - self.true_q  # [E, N]
+
+        scheduled = self.op_scheduled_flag.astype(bool)
+        true_T_t = (self.next_schedule_time * self.pt_upper_bound)[:, None]
+
+        r_rel = np.where(scheduled, 0.0, np.maximum(true_r - true_T_t, 0.0) / self.pt_upper_bound)
+        q_rel = np.where(scheduled, 0.0, self.true_q / self.pt_upper_bound)
+        slack_rel = np.where(scheduled, 0.0, op_slack / self.pt_upper_bound)
+
+        self.true_r = np.where(scheduled, 0.0, true_r)
+        return r_rel, q_rel, slack_rel
+
     def construct_op_features(self):
         scheduled = self.op_scheduled_flag.astype(bool)      # [E, N]
         op_remain_pt = np.where(scheduled, self.op_remain_work, self.op_min_pt)
 
-        self.fea_j = np.stack((self.op_scheduled_flag,
-                               op_remain_pt
-                               ), axis=2)
+        if self.use_tsr:
+            r_rel, q_rel, slack_rel = self.compute_tsr_quantities()
+            self.fea_j = np.stack((self.op_scheduled_flag,
+                                   op_remain_pt,
+                                   r_rel,
+                                   q_rel,
+                                   slack_rel), axis=2)
+        else:
+            self.fea_j = np.stack((self.op_scheduled_flag,
+                                   op_remain_pt
+                                   ), axis=2)
 
     def _mch_maint_ops_left(self):
         k = self.true_maint_k
@@ -447,7 +557,18 @@ class MultiFJSSPEnv:
         est[mask] = -1.0
         eet[mask] = -1.0
 
-        self.fea_pairs = np.stack((pt, est, eet), axis=-1)
+        if self.use_tsr:
+            env_idx = np.arange(self.number_of_envs)[:, None]
+            true_eft = (pfa + self.candidate_pt) * self.pt_upper_bound  # [E,J,M]
+            q_cand = self.true_q[env_idx, self.candidate]               # [E,J]
+            delta_lb = np.maximum(
+                true_eft + q_cand[:, :, None] - self.true_LB0[:, None, None], 0.0
+            ) / self.pt_upper_bound
+            delta_lb[mask] = -1.0
+            self.delta_lb_jm = delta_lb
+            self.fea_pairs = np.stack((pt, est, eet, delta_lb), axis=-1)
+        else:
+            self.fea_pairs = np.stack((pt, est, eet), axis=-1)
 
     def construct_all_pair_features(self):
         rpr = self.alive_process_relation             # [E,N,M]
@@ -475,5 +596,13 @@ class MultiFJSSPEnv:
             est_full[env_f, op_f, :] = est_jm[job_active, :]
             eft_full[env_f, op_f, :] = eft_jm[job_active, :]
 
-        self.fea_all_pairs = np.stack([f_pt, est_full, eft_full], axis=-1)  # [E,N,M,3]
+        if self.use_tsr:
+            delta_lb_full = np.full_like(est_full, -1.0)
+            if job_active.any():
+                env_f = env_idx[job_active]
+                op_f = op_idx[job_active]
+                delta_lb_full[env_f, op_f, :] = self.delta_lb_jm[job_active, :]
+            self.fea_all_pairs = np.stack([f_pt, est_full, eft_full, delta_lb_full], axis=-1)  # [E,N,M,4]
+        else:
+            self.fea_all_pairs = np.stack([f_pt, est_full, eft_full], axis=-1)  # [E,N,M,3]
         self.fea_all_pairs[~rpr, 0] = 0.0

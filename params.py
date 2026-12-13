@@ -95,4 +95,25 @@ parser.add_argument('--mch_method', nargs='+', default=['EFT'],
 parser.add_argument('--cover_heu_flag', type=str2bool, default=True,
                     help='Whether covering test results of heuristics')
 
-configs = parser.parse_args()
+# args for TropicalSched (default values preserve original SchedFormer behavior)
+parser.add_argument('--use_tsr', type=str2bool, default=False,
+                    help='Enable Tropical State Representation (r, q, slack, delta_lb)')
+parser.add_argument('--attn_type', type=str, default='softmax', choices=['softmax', 'tda', 'mhta'],
+                    help='Attention mechanism type')
+parser.add_argument('--tau0', type=float, default=1.0, help='Initial temperature for soft-tropical attention')
+parser.add_argument('--tau_end', type=float, default=0.05, help='Final temperature for soft-tropical attention')
+parser.add_argument('--tau_frac', type=float, default=0.8, help='Fraction of training updates for tau annealing')
+parser.add_argument('--polarity', type=str, default='both', choices=['max', 'both'],
+                    help='Head polarity for TDA (max-only or half max-plus / half min-plus)')
+parser.add_argument('--bias_type', type=str, default='rope', choices=['none', 'rope', 'chain', 'hilbert'],
+                    help='Positional/relational bias type for O2O self-attention')
+parser.add_argument('--head_type', type=str, default='mlp', choices=['mlp', 'rational'],
+                    help='Decision head type')
+parser.add_argument('--lag', type=str2bool, default=False,
+                    help='Enable time-lag constraint (Eq. 14) for E3 zero-shot evaluation')
+parser.add_argument('--rule_eq12', type=str2bool, default=False,
+                    help='Enable Eq. 12 setup rule (setup after both op & mch ready) for E3')
+parser.add_argument('--rule_eq13', type=str2bool, default=False,
+                    help='Enable Eq. 13 parallel maintenance+setup rule for E3')
+
+configs, _ = parser.parse_known_args()
