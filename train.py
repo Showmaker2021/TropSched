@@ -147,8 +147,19 @@ class Trainer:
             flag_trans = configs.flag_trans
 
         train_score_list = list()
+        start_update = getattr(self.config, 'resume_epoch', 0)
+        if start_update > 0:
+            ckpt_path = os.path.join(configs.log_path, 'models', f'checkpoint{start_update}.pth')
+            self.model.load_state_dict(torch.load(ckpt_path, map_location=device))
+            for _ in range(start_update // self.accmulation_step):
+                self.scheduler.step()
+            score_file = os.path.join(configs.log_path, 'Train_score.npy')
+            if os.path.exists(score_file):
+                train_score_list = np.load(score_file).tolist()[:start_update]
+            print(f"Resumed from {ckpt_path} (starting at episode {start_update + 1})")
 
-        for i_update in tqdm(range(self.max_updates), file=sys.stdout, desc="progress", colour='red'):
+        for i_update in tqdm(range(start_update, self.max_updates), initial=start_update, total=self.max_updates,
+                             file=sys.stdout, desc="progress", colour='red'):
 
             ep_st = time.time()
             cur_tau = tau_at(i_update, self.max_updates, self.config.tau0, self.config.tau_end, self.config.tau_frac)
