@@ -1,4 +1,5 @@
 import math
+import sys
 import typing
 from typing import Optional, Tuple, Union
 
@@ -466,17 +467,30 @@ def make_head_tau_mult(heads: int) -> torch.Tensor:
     return torch.tensor([base[i % len(base)] for i in range(heads)], dtype=torch.float32)
 
 
-def lse_fp32(x: Tensor, tau: Tensor, dim: int) -> Tensor:
-    """
-    Numerically stable soft-max: tau * logsumexp(x / tau, dim=dim),
-    forced to float32 with autocast disabled to prevent fp16 overflow at small tau.
-    """
+def _lse_fp32_eager(x: Tensor, tau: Tensor, dim: int) -> Tensor:
     orig_dtype = x.dtype
     with torch.amp.autocast(device_type=x.device.type, enabled=False):
         x32 = x.float()
         tau32 = tau.float().clamp_min(1e-6)
         out32 = (tau32 * torch.logsumexp(x32 / tau32, dim=dim, keepdim=True)).squeeze(dim)
     return out32.to(orig_dtype)
+
+
+if sys.platform != 'win32' and hasattr(torch, 'compile'):
+    try:
+        _lse_fp32_compiled = torch.compile(_lse_fp32_eager, dynamic=True)
+    except Exception:
+        _lse_fp32_compiled = _lse_fp32_eager
+else:
+    _lse_fp32_compiled = _lse_fp32_eager
+
+
+def lse_fp32(x: Tensor, tau: Tensor, dim: int) -> Tensor:
+    """
+    Numerically stable soft-max: tau * logsumexp(x / tau, dim=dim),
+    forced to float32 with autocast disabled to prevent fp16 overflow at small tau.
+    """
+    return _lse_fp32_compiled(x, tau, dim)
 
 
 def scatter_lse(src: Tensor, index: Tensor, dim_size: int, tau: Tensor) -> Tensor:
