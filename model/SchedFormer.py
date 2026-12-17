@@ -48,6 +48,7 @@ class ScheduleFormerLayer(nn.Module):
         self.attn_type = getattr(config, 'attn_type', 'softmax')
         self.polarity = getattr(config, 'polarity', 'both')
         self.bias_type = getattr(config, 'bias_type', 'chain')
+        self.use_edge_q = getattr(config, 'use_edge_q', False)
 
         self.op_self_attention_blocks = torch.nn.ModuleList()
         self.mc_self_attention_blocks = torch.nn.ModuleList()
@@ -86,7 +87,8 @@ class ScheduleFormerLayer(nn.Module):
                     heads=self.num_head,
                     dropout=self.dropout_prob,
                     polarity=self.polarity,
-                    mhta_mode=(self.attn_type == 'mhta')))
+                    mhta_mode=(self.attn_type == 'mhta'),
+                    use_edge_q=self.use_edge_q))
             else:
                 self.Cross_attention_blocks.append(MixedCrossAttention(
                     d_op=self.hidden_dim,

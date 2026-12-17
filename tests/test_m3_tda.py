@@ -176,18 +176,19 @@ def test_Tj_variants_and_E3_rules():
     device = 'cpu'
     B, J, O, M = 2, 3, 3, 3
     N = J * O
-    for attn_type, bias_type, head_type in [
-        ('tda', 'rope', 'rational'),
-        ('tda', 'hilbert', 'mlp'),
-        ('tda', 'none', 'mlp'),
-        ('mhta', 'none', 'mlp'),
+    for attn_type, bias_type, head_type, use_edge_q in [
+        ('tda', 'rope', 'rational', False),
+        ('tda', 'rope_chain', 'mlp', True),
+        ('tda', 'hilbert', 'mlp', False),
+        ('tda', 'none', 'mlp', False),
+        ('mhta', 'none', 'mlp', False),
     ]:
         cfg = SimpleNamespace(
             device=device, fea_j_input_dim=5, fea_m_input_dim=4, fea_e_input_dim=4,
             num_layer=1, hidden_dim=16, multi_head=4, dropout_prob=0.0,
             num_mlp_layers_actor=2, hidden_dim_actor=32,
             use_tsr=True, attn_type=attn_type, polarity='both',
-            bias_type=bias_type, head_type=head_type,
+            bias_type=bias_type, head_type=head_type, use_edge_q=use_edge_q,
         )
         m = ScheduleFormer(cfg)
         m.set_tau(0.05)

@@ -105,8 +105,10 @@ parser.add_argument('--tau_end', type=float, default=0.05, help='Final temperatu
 parser.add_argument('--tau_frac', type=float, default=0.8, help='Fraction of training updates for tau annealing')
 parser.add_argument('--polarity', type=str, default='both', choices=['max', 'both'],
                     help='Head polarity for TDA (max-only or half max-plus / half min-plus)')
-parser.add_argument('--bias_type', type=str, default='rope', choices=['none', 'rope', 'chain', 'hilbert'],
+parser.add_argument('--bias_type', type=str, default='rope', choices=['none', 'rope', 'chain', 'rope_chain', 'hilbert'],
                     help='Positional/relational bias type for O2O self-attention')
+parser.add_argument('--use_edge_q', type=str2bool, default=False,
+                    help='Inject edge features into query stream in TropConv (like TransformerConv2)')
 parser.add_argument('--head_type', type=str, default='mlp', choices=['mlp', 'rational'],
                     help='Decision head type')
 parser.add_argument('--lag', type=str2bool, default=False,

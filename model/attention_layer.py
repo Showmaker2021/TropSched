@@ -526,6 +526,7 @@ class TropConv(MessagePassing):
         edge_dim: Optional[int] = None,
         polarity: str = 'both',
         mhta_mode: bool = False,
+        use_edge_q: bool = False,
         **kwargs,
     ):
         kwargs.setdefault('aggr', 'add')
@@ -546,10 +547,12 @@ class TropConv(MessagePassing):
         if edge_dim is not None:
             self.lin_edge_k = Linear(edge_dim, heads * out_channels, bias=False)
             self.lin_edge_v = Linear(edge_dim, heads * out_channels, bias=False)
+            self.lin_edge_q = Linear(edge_dim, heads * out_channels, bias=False) if use_edge_q else None
             self.norm = RMSNorm(edge_dim)
         else:
             self.lin_edge_k = None
             self.lin_edge_v = None
+            self.lin_edge_q = None
             self.norm = None
 
         pol = make_head_polarity(heads, 'max' if mhta_mode else polarity)
@@ -593,6 +596,8 @@ class TropConv(MessagePassing):
             e = self.norm(edge_attr)
             k = k + self.lin_edge_k(e).view(-1, H, C)
             v = v + self.lin_edge_v(e).view(-1, H, C)
+            if self.lin_edge_q is not None:
+                q = q + self.lin_edge_q(e).view(-1, H, C)
 
         tau = self._effective_tau(x_dst.device)
         if self.mhta_mode:
@@ -616,7 +621,7 @@ class TropCrossAttention(nn.Module):
     Drop-in replacement for MixedCrossAttention using HeteroConv(TropConv) + self.mix.
     """
     def __init__(self, d_op, d_mch, d_edge, d_hidden, heads=8, dropout=0.0,
-                 polarity='both', mhta_mode=False):
+                 polarity='both', mhta_mode=False, use_edge_q=False):
         super().__init__()
         assert d_hidden % heads == 0
         self.d_hidden = d_hidden
@@ -635,6 +640,7 @@ class TropCrossAttention(nn.Module):
                 edge_dim=d_edge,
                 polarity=polarity,
                 mhta_mode=mhta_mode,
+                use_edge_q=use_edge_q,
             ),
             ('mch', 'recruit', 'op'): TropConv(
                 in_channels=(d_hidden, d_hidden),
@@ -643,6 +649,7 @@ class TropCrossAttention(nn.Module):
                 edge_dim=d_edge,
                 polarity=polarity,
                 mhta_mode=mhta_mode,
+                use_edge_q=use_edge_q,
             ),
         }, aggr='sum')
 
@@ -689,18 +696,18 @@ class TropSelfAttention_OP(nn.Module):
         self.register_buffer('tau_mult', make_head_tau_mult(num_heads).view(1, num_heads, 1))
         self.register_buffer('base_tau', torch.tensor(1.0, dtype=torch.float32))
 
-        if bias_type == 'rope':
+        if bias_type in ('rope', 'rope_chain'):
             assert self.d_k % 2 == 0
             inv_freq = 1.0 / (rope_base ** (torch.arange(0, self.d_k, 2).float() / self.d_k))
             self.register_buffer("inv_freq", inv_freq)
-        elif bias_type == 'chain':
+        if bias_type in ('chain', 'rope_chain'):
             # MLP over [normalized_step_cost_dist, slack_i, slack_j] -> [num_heads]
             self.chain_mlp = nn.Sequential(
                 nn.Linear(3, 32),
                 nn.SiLU(),
                 nn.Linear(32, num_heads),
             )
-        elif bias_type == 'hilbert':
+        if bias_type == 'hilbert':
             self.hilbert_scale = nn.Parameter(torch.ones(1, num_heads, 1, 1))
 
     def set_tau(self, tau: float):
@@ -729,7 +736,7 @@ class TropSelfAttention_OP(nn.Module):
         K = self.W_k(x).view(BJ, O, self.num_heads, self.d_k).transpose(1, 2)
         V = self.W_v(x).view(BJ, O, self.num_heads, self.d_k).transpose(1, 2)
 
-        if self.bias_type == 'rope':
+        if self.bias_type in ('rope', 'rope_chain'):
             Q, K = self._apply_rope(Q, K)
 
         tau = (self.base_tau.to(x.device) * self.tau_mult.to(x.device)).clamp_min(1e-6)
@@ -738,7 +745,7 @@ class TropSelfAttention_OP(nn.Module):
         # Tropical score: LSE_tau(q_i + k_j) -> [BJ, H, O, O]
         s = lse_fp32(Q[:, :, :, None, :] + K[:, :, None, :, :], tau_s.unsqueeze(-1), dim=-1)
 
-        if self.bias_type == 'chain' and raw_fea_j is not None and raw_fea_j.size(-1) >= 5:
+        if self.bias_type in ('chain', 'rope_chain') and raw_fea_j is not None and raw_fea_j.size(-1) >= 5:
             # raw_fea_j: [B, J*O, 5] -> r_rel at idx 2, slack_rel at idx 4
             rf = raw_fea_j.view(BJ, O, -1)
             r_rel = rf[:, :, 2]      # [BJ, O]
