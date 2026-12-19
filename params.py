@@ -123,5 +123,7 @@ parser.add_argument('--use_waste', type=str2bool, default=False,
                     help='F1: Enable exact step waste edge feature (dim +1 on pair features)')
 parser.add_argument('--use_regret', type=str2bool, default=False,
                     help='F2: Enable row/col EFT regret features in decision head (+2 dims)')
+parser.add_argument('--use_pressure', type=str2bool, default=False,
+                    help='F3: Enable 1-machine bottleneck pressure feature on machines (dim 4 -> 5)')
 
 configs, _ = parser.parse_known_args()

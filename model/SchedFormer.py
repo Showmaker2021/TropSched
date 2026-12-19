@@ -63,8 +63,9 @@ class ScheduleFormerLayer(nn.Module):
 
         use_tsr = getattr(config, 'use_tsr', False)
         use_waste = getattr(config, 'use_waste', False)
+        use_pressure = getattr(config, 'use_pressure', False)
         self.fea_j_input_dim = 5 if (use_tsr and config.fea_j_input_dim == 2) else config.fea_j_input_dim
-        self.fea_m_input_dim = config.fea_m_input_dim
+        self.fea_m_input_dim = 5 if (use_pressure and config.fea_m_input_dim == 4) else config.fea_m_input_dim
         if config.fea_e_input_dim == 3:
             self.fea_e_input_dim = 3 + int(bool(use_tsr)) + int(bool(use_waste))
         else:

@@ -54,7 +54,7 @@ class EnvState:
 
 class MultiFJSSPEnv:
     def __init__(self, n_j, n_m, use_tsr=None, use_lag=None, rule_eq12=None, rule_eq13=None,
-                 use_waste=None):
+                 use_waste=None, use_pressure=None):
         self.number_of_jobs = n_j
         self.number_of_machines = n_m
         self.use_tsr = configs.use_tsr if use_tsr is None else use_tsr
@@ -62,6 +62,7 @@ class MultiFJSSPEnv:
         self.rule_eq12 = configs.rule_eq12 if rule_eq12 is None else rule_eq12
         self.rule_eq13 = configs.rule_eq13 if rule_eq13 is None else rule_eq13
         self.use_waste = configs.use_waste if use_waste is None else use_waste
+        self.use_pressure = configs.use_pressure if use_pressure is None else use_pressure
         self.state = EnvState()
 
     def set_static_properties(self):
@@ -104,6 +105,8 @@ class MultiFJSSPEnv:
 
         self.process_relation = (self.true_op_pt != 0)
         self.reverse_process_relation = ~self.process_relation
+        op_mch_deg = np.sum(self.process_relation, axis=2, keepdims=True)  # [E, N, 1]
+        self.dedicated_op_mch = self.process_relation & (op_mch_deg == 1)  # [E, N, M]
 
         self.compatible_mch = np.sum(self.process_relation, 1)
 
@@ -537,14 +540,59 @@ class MultiFJSSPEnv:
             ops_left[has_maint] = np.where(cnt_eff == 0, k_eff, k_eff - np.mod(cnt_eff, k_eff))
         return ops_left
 
+    def _compute_machine_pressure(self):
+        """
+        F3: Exact 1-machine bottleneck pressure over dedicated unscheduled operations
+        S_m = {i unscheduled : |M_i| = 1 and M_i = {m}}:
+            B_m = max(AT_m, min_{i in S_m} r_i) + sum_{i in S_m} p_i + min_{i in S_m} q_i
+            pressure_m = max(0, B_m - LB0) / pt_upper_bound   (0 when S_m is empty)
+        """
+        if not self.use_tsr:
+            self.compute_tsr_quantities()
+
+        unsched = (self.op_scheduled_flag == 0)[:, :, None]                # [E, N, 1]
+        in_sm = self.dedicated_op_mch & unsched                            # [E, N, M]
+        has_sm = np.any(in_sm, axis=1)                                     # [E, M]
+
+        r_3d = self.true_r[:, :, None]                                     # [E, N, 1]
+        q_3d = self.true_q[:, :, None]                                     # [E, N, 1]
+
+        min_r = np.min(np.where(in_sm, r_3d, np.inf), axis=1)              # [E, M]
+        min_q = np.min(np.where(in_sm, q_3d, np.inf), axis=1)              # [E, M]
+        sum_p = np.sum(np.where(in_sm, self.true_op_pt, 0.0), axis=1)      # [E, M]
+
+        min_r = np.where(has_sm, min_r, 0.0)
+        min_q = np.where(has_sm, min_q, 0.0)
+        at_m = self.true_mch_free_time                                     # [E, M]
+
+        b_m = np.where(has_sm, np.maximum(at_m, min_r) + sum_p + min_q, 0.0)
+        self.true_B_m = b_m
+        self.has_Sm = has_sm
+
+        pressure = np.where(
+            has_sm,
+            np.maximum(0.0, b_m - self.true_LB0[:, None]) / self.pt_upper_bound,
+            0.0,
+        )
+        return pressure
+
     def construct_mch_features(self):
         mch_maint_ops_left = self._mch_maint_ops_left()  # [E, M]
 
-        self.fea_m = np.stack((
-            self.mch_remain_work,
-            self.mch_working_flag,
-            mch_maint_ops_left,
-            self.maint_time), axis=2)
+        if self.use_pressure:
+            pressure_m = self._compute_machine_pressure()
+            self.fea_m = np.stack((
+                self.mch_remain_work,
+                self.mch_working_flag,
+                mch_maint_ops_left,
+                self.maint_time,
+                pressure_m), axis=2)
+        else:
+            self.fea_m = np.stack((
+                self.mch_remain_work,
+                self.mch_working_flag,
+                mch_maint_ops_left,
+                self.maint_time), axis=2)
 
     def _compute_true_est_pairs(self):
         """Compute exact unnormalized EST_abs [E, J, M] on true_* arrays."""
