@@ -9,6 +9,31 @@ from model.attention_layer import MixedCrossAttention, EdgeUpdater, \
 from model.sub_layers import MLP, RMSNorm, SwiGLU
 
 
+def compute_pair_regret(fea_pairs: torch.Tensor, dynamic_pair_mask: torch.Tensor,
+                        big: float = 1e4) -> torch.Tensor:
+    """
+    F2: Row and column EFT regret over feasible (candidate op, machine) pairs.
+        fea_pairs: [B, J, M, pair_dim] where index 2 is EET (normalized EFT).
+        dynamic_pair_mask: [B, J, M] bool (True = infeasible pair).
+    Returns [B, J, M, 2] containing [row_regret, col_regret], zeroed on infeasible pairs
+    and on completely masked rows/columns.
+    """
+    eet = fea_pairs[..., 2]
+    mask = dynamic_pair_mask.bool()
+    valid = ~mask
+
+    eet_m = torch.where(mask, torch.full_like(eet, big), eet)
+    min_row = eet_m.min(dim=2, keepdim=True).values  # [B, J, 1]
+    min_col = eet_m.min(dim=1, keepdim=True).values  # [B, 1, M]
+
+    row_has_valid = valid.any(dim=2, keepdim=True)
+    col_has_valid = valid.any(dim=1, keepdim=True)
+
+    row_regret = torch.where(valid & row_has_valid, eet - min_row, torch.zeros_like(eet))
+    col_regret = torch.where(valid & col_has_valid, eet - min_col, torch.zeros_like(eet))
+    return torch.stack([row_regret, col_regret], dim=-1)
+
+
 class RationalTropHead(nn.Module):
     """
     Tropical rational decision head: u = lse_tau(W^+ + z) - lse_tau(W^- + z).
@@ -208,8 +233,9 @@ class ScheduleFormer(nn.Module):
         self.op_norm = RMSNorm(self.hidden_dim)
         self.mc_norm = RMSNorm(self.hidden_dim)
 
+        self.use_regret = bool(getattr(config, 'use_regret', False))
         self.head_type = getattr(config, 'head_type', 'mlp')
-        actor_in_dim = self.hidden_dim * 2 + self.pair_input_dim
+        actor_in_dim = self.hidden_dim * 2 + self.pair_input_dim + (2 if self.use_regret else 0)
         if self.head_type == 'rational':
             self.actor = RationalTropHead(actor_in_dim, config.hidden_dim_actor).to(device)
         else:
@@ -252,7 +278,14 @@ class ScheduleFormer(nn.Module):
         Fea_j_JC_serialized = self.op_norm(Fea_j_JC_serialized)
         Fea_m_serialized = self.mc_norm(Fea_m_serialized)
 
-        candidate_feature = torch.cat((Fea_j_JC_serialized, Fea_m_serialized, Fea_e_serialized), dim=-1)
+        if self.use_regret:
+            regret = compute_pair_regret(fea_pairs, dynamic_pair_mask)
+            regret_serialized = regret.reshape(sz_b, M * J, 2)
+            candidate_feature = torch.cat(
+                (Fea_j_JC_serialized, Fea_m_serialized, Fea_e_serialized, regret_serialized), dim=-1
+            )
+        else:
+            candidate_feature = torch.cat((Fea_j_JC_serialized, Fea_m_serialized, Fea_e_serialized), dim=-1)
         candidate_scores = self.actor(candidate_feature)
         candidate_scores = candidate_scores.squeeze(-1)
         # masking incompatible op-mch pairs

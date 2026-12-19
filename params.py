@@ -121,5 +121,7 @@ parser.add_argument('--resume_epoch', type=int, default=0,
                     help='Resume training from checkpoint{resume_epoch}.pth (0 = train from scratch)')
 parser.add_argument('--use_waste', type=str2bool, default=False,
                     help='F1: Enable exact step waste edge feature (dim +1 on pair features)')
+parser.add_argument('--use_regret', type=str2bool, default=False,
+                    help='F2: Enable row/col EFT regret features in decision head (+2 dims)')
 
 configs, _ = parser.parse_known_args()
