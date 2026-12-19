@@ -119,5 +119,7 @@ parser.add_argument('--rule_eq13', type=str2bool, default=False,
                     help='Enable Eq. 13 parallel maintenance+setup rule for E3')
 parser.add_argument('--resume_epoch', type=int, default=0,
                     help='Resume training from checkpoint{resume_epoch}.pth (0 = train from scratch)')
+parser.add_argument('--use_waste', type=str2bool, default=False,
+                    help='F1: Enable exact step waste edge feature (dim +1 on pair features)')
 
 configs, _ = parser.parse_known_args()

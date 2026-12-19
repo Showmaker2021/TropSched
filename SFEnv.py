@@ -53,13 +53,15 @@ class EnvState:
 
 
 class MultiFJSSPEnv:
-    def __init__(self, n_j, n_m, use_tsr=None, use_lag=None, rule_eq12=None, rule_eq13=None):
+    def __init__(self, n_j, n_m, use_tsr=None, use_lag=None, rule_eq12=None, rule_eq13=None,
+                 use_waste=None):
         self.number_of_jobs = n_j
         self.number_of_machines = n_m
         self.use_tsr = configs.use_tsr if use_tsr is None else use_tsr
         self.use_lag = configs.lag if use_lag is None else use_lag
         self.rule_eq12 = configs.rule_eq12 if rule_eq12 is None else rule_eq12
         self.rule_eq13 = configs.rule_eq13 if rule_eq13 is None else rule_eq13
+        self.use_waste = configs.use_waste if use_waste is None else use_waste
         self.state = EnvState()
 
     def set_static_properties(self):
@@ -544,6 +546,45 @@ class MultiFJSSPEnv:
             mch_maint_ops_left,
             self.maint_time), axis=2)
 
+    def _compute_true_est_pairs(self):
+        """Compute exact unnormalized EST_abs [E, J, M] on true_* arrays."""
+        cand_ft = self.true_candidate_free_time[:, :, None]  # [E, J, 1]
+        mch_ft = self.true_mch_free_time[:, None, :]         # [E, 1, M]
+        if self.step_count == 0:
+            return np.maximum(cand_ft, mch_ft)
+
+        tt_true = self._get_trans_time_pairs(normalized=False)  # [E, J, M]
+        st_true = self._get_setup_time_pairs(normalized=False)  # [E, J, M]
+        if self.rule_eq12:
+            return np.maximum(cand_ft + tt_true, mch_ft) + st_true
+        elif self.rule_eq13:
+            pend = self.true_last_mch_maint_added[:, None, :]
+            return np.maximum(cand_ft + tt_true, (mch_ft - pend) + np.maximum(pend, st_true))
+        else:
+            return np.maximum(cand_ft + tt_true, mch_ft + st_true)
+
+    def _compute_waste_pairs(self, mask):
+        """
+        F1: Compute exact waste_ijm on true_* arrays, normalized once by pt_upper_bound.
+            waste_ijm = (EST_abs - AT_m) + (PT_ijm - min_pt_i) + maint_time_m * due_after
+        """
+        env_idx = np.arange(self.number_of_envs)[:, None]
+        est_abs = self._compute_true_est_pairs()                                # [E, J, M]
+        at_m = self.true_mch_free_time[:, None, :]                              # [E, 1, M]
+        pt_ijm = self.true_op_pt[env_idx, self.candidate]                       # [E, J, M]
+        min_pt_i = self.true_op_min_pt[env_idx, self.candidate][:, :, None]     # [E, J, 1]
+
+        k = self.true_maint_k
+        cnt_next = self.mch_ops_since_maint + 1
+        due_after = ((cnt_next == k) & (k > 0))[:, None, :]                     # [E, 1, M]
+        maint_m = self.true_maint_time[:, None, :]                              # [E, 1, M]
+
+        true_waste = (est_abs - at_m) + (pt_ijm - min_pt_i) + maint_m * due_after
+        self.true_waste_jm = np.where(mask, -1.0, true_waste)
+        waste = true_waste / self.pt_upper_bound
+        waste[mask] = -1.0
+        return waste
+
     def construct_pair_features(self):
         mask = self.dynamic_pair_mask                 # [E,J,M]
         pfa = self.pair_free_after_const_time         # [E,J,M]
@@ -557,6 +598,7 @@ class MultiFJSSPEnv:
         est[mask] = -1.0
         eet[mask] = -1.0
 
+        feats = [pt, est, eet]
         if self.use_tsr:
             env_idx = np.arange(self.number_of_envs)[:, None]
             true_eft = (pfa + self.candidate_pt) * self.pt_upper_bound  # [E,J,M]
@@ -566,9 +608,14 @@ class MultiFJSSPEnv:
             ) / self.pt_upper_bound
             delta_lb[mask] = -1.0
             self.delta_lb_jm = delta_lb
-            self.fea_pairs = np.stack((pt, est, eet, delta_lb), axis=-1)
-        else:
-            self.fea_pairs = np.stack((pt, est, eet), axis=-1)
+            feats.append(delta_lb)
+
+        if self.use_waste:
+            waste = self._compute_waste_pairs(mask)
+            self.waste_jm = waste
+            feats.append(waste)
+
+        self.fea_pairs = np.stack(feats, axis=-1)
 
     def construct_all_pair_features(self):
         rpr = self.alive_process_relation             # [E,N,M]
@@ -596,13 +643,22 @@ class MultiFJSSPEnv:
             est_full[env_f, op_f, :] = est_jm[job_active, :]
             eft_full[env_f, op_f, :] = eft_jm[job_active, :]
 
+        feats_all = [f_pt, est_full, eft_full]
         if self.use_tsr:
             delta_lb_full = np.full_like(est_full, -1.0)
             if job_active.any():
                 env_f = env_idx[job_active]
                 op_f = op_idx[job_active]
                 delta_lb_full[env_f, op_f, :] = self.delta_lb_jm[job_active, :]
-            self.fea_all_pairs = np.stack([f_pt, est_full, eft_full, delta_lb_full], axis=-1)  # [E,N,M,4]
-        else:
-            self.fea_all_pairs = np.stack([f_pt, est_full, eft_full], axis=-1)  # [E,N,M,3]
+            feats_all.append(delta_lb_full)
+
+        if self.use_waste:
+            waste_full = np.full_like(est_full, -1.0)
+            if job_active.any():
+                env_f = env_idx[job_active]
+                op_f = op_idx[job_active]
+                waste_full[env_f, op_f, :] = self.waste_jm[job_active, :]
+            feats_all.append(waste_full)
+
+        self.fea_all_pairs = np.stack(feats_all, axis=-1)
         self.fea_all_pairs[~rpr, 0] = 0.0

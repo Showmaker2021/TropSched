@@ -37,9 +37,13 @@ class ScheduleFormerLayer(nn.Module):
         super(ScheduleFormerLayer, self).__init__()
 
         use_tsr = getattr(config, 'use_tsr', False)
+        use_waste = getattr(config, 'use_waste', False)
         self.fea_j_input_dim = 5 if (use_tsr and config.fea_j_input_dim == 2) else config.fea_j_input_dim
         self.fea_m_input_dim = config.fea_m_input_dim
-        self.fea_e_input_dim = 4 if (use_tsr and config.fea_e_input_dim == 3) else config.fea_e_input_dim
+        if config.fea_e_input_dim == 3:
+            self.fea_e_input_dim = 3 + int(bool(use_tsr)) + int(bool(use_waste))
+        else:
+            self.fea_e_input_dim = config.fea_e_input_dim
 
         self.num_layers = config.num_layer
         self.hidden_dim = config.hidden_dim
@@ -191,8 +195,12 @@ class ScheduleFormer(nn.Module):
         device = torch.device(config.device)
         self.hidden_dim = config.hidden_dim
         use_tsr = getattr(config, 'use_tsr', False)
+        use_waste = getattr(config, 'use_waste', False)
         # raw dimension of the op-machine pair features
-        self.pair_input_dim = 4 if (use_tsr and config.fea_e_input_dim == 3) else config.fea_e_input_dim
+        if config.fea_e_input_dim == 3:
+            self.pair_input_dim = 3 + int(bool(use_tsr)) + int(bool(use_waste))
+        else:
+            self.pair_input_dim = config.fea_e_input_dim
 
         self.feature_exact = ScheduleFormerLayer(config).to(device)
         self.proj_pair = nn.Linear(self.pair_input_dim, self.hidden_dim)
@@ -222,7 +230,7 @@ class ScheduleFormer(nn.Module):
             self.actor.set_tau(tau)
 
     def forward(self, fea_j, op_full_mask, mc_full_mask, op_mc_relation, fea_all_pairs,
-                candidate, fea_m, dynamic_pair_mask, fea_pairs):
+                candidate, fea_m, dynamic_pair_mask, fea_pairs, return_logits: bool = False):
         sz_b, M = fea_m.size(0), fea_m.size(1)
         J = candidate.size(1)
 
@@ -251,4 +259,6 @@ class ScheduleFormer(nn.Module):
         candidate_scores[dynamic_pair_mask.reshape(sz_b, -1)] = float('-inf')
         pi = F.softmax(candidate_scores, dim=1)
 
+        if return_logits:
+            return pi, candidate_scores
         return pi
