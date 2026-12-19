@@ -151,12 +151,29 @@ class Trainer:
         if start_update > 0:
             ckpt_path = os.path.join(configs.log_path, 'models', f'checkpoint{start_update}.pth')
             self.model.load_state_dict(torch.load(ckpt_path, map_location=device))
-            for _ in range(start_update // self.accmulation_step):
-                self.scheduler.step()
+            state_path = os.path.join(configs.log_path, 'models', f'trainer_state_{start_update}.pt')
+            if os.path.exists(state_path):
+                tstate = torch.load(state_path, map_location=device, weights_only=False)
+                self.optimizer.load_state_dict(tstate['optimizer'])
+                self.scheduler.load_state_dict(tstate['scheduler'])
+                if 'scaler' in tstate and self.use_amp:
+                    self.scaler.load_state_dict(tstate['scaler'])
+                if 'py_rng' in tstate:
+                    random.setstate(tstate['py_rng'])
+                if 'np_rng' in tstate:
+                    np.random.set_state(tstate['np_rng'])
+                if 'torch_rng' in tstate:
+                    torch.set_rng_state(tstate['torch_rng'].cpu())
+                if 'cuda_rng' in tstate and torch.cuda.is_available() and tstate['cuda_rng'] is not None:
+                    torch.cuda.set_rng_state_all([s.cpu() for s in tstate['cuda_rng']])
+                print(f"Resumed model + optimizer/scheduler/RNG from {state_path} (episode {start_update + 1})")
+            else:
+                for _ in range(start_update // self.accmulation_step):
+                    self.scheduler.step()
+                print(f"Resumed model weights only from {ckpt_path} (starting at episode {start_update + 1})")
             score_file = os.path.join(configs.log_path, 'Train_score.npy')
             if os.path.exists(score_file):
                 train_score_list = np.load(score_file).tolist()[:start_update]
-            print(f"Resumed from {ckpt_path} (starting at episode {start_update + 1})")
 
         for i_update in tqdm(range(start_update, self.max_updates), initial=start_update, total=self.max_updates,
                              file=sys.stdout, desc="progress", colour='red'):
@@ -332,6 +349,16 @@ class Trainer:
 
     def save_model(self, epoch):
         torch.save(self.model.state_dict(), configs.log_path + f'/models/checkpoint{epoch+1}.pth')
+        tstate = {
+            'optimizer': self.optimizer.state_dict(),
+            'scheduler': self.scheduler.state_dict(),
+            'scaler': self.scaler.state_dict(),
+            'py_rng': random.getstate(),
+            'np_rng': np.random.get_state(),
+            'torch_rng': torch.get_rng_state(),
+            'cuda_rng': torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+        }
+        torch.save(tstate, configs.log_path + f'/models/trainer_state_{epoch+1}.pt')
 
 
 def main():
