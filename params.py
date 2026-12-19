@@ -125,5 +125,11 @@ parser.add_argument('--use_regret', type=str2bool, default=False,
                     help='F2: Enable row/col EFT regret features in decision head (+2 dims)')
 parser.add_argument('--use_pressure', type=str2bool, default=False,
                     help='F3: Enable 1-machine bottleneck pressure feature on machines (dim 4 -> 5)')
+parser.add_argument('--use_axial', type=str2bool, default=False,
+                    help='F4: Enable axial pair attention block before decision head')
+parser.add_argument('--axial_type', type=str, default='trop', choices=['trop', 'softmax'],
+                    help='Attention type inside F4 axial block (trop or softmax)')
+parser.add_argument('--axial_dim', type=int, default=32,
+                    help='Hidden dimension of F4 axial attention block')
 
 configs, _ = parser.parse_known_args()

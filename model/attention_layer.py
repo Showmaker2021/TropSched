@@ -25,7 +25,7 @@ if typing.TYPE_CHECKING:
 else:
     from torch.jit import _overload_method as overload
 
-from model.sub_layers import RMSNorm
+from model.sub_layers import RMSNorm, SwiGLU
 
 
 class MultiheadSelfAttention_for_OP_withRoPE(nn.Module):
@@ -816,3 +816,163 @@ class TropSelfAttention_MC(nn.Module):
         o = torch.where(torch.isfinite(o), o, torch.zeros_like(o))
         o = o.permute(0, 2, 1, 3).contiguous().view(B, M, d)
         return self.W_o(o)
+
+
+def trop_self_attn(
+    h: Tensor,
+    mask_2d: Tensor,
+    tau: Tensor,
+    pol: Tensor,
+    W_q: nn.Module,
+    W_k: nn.Module,
+    W_v: nn.Module,
+    W_o: nn.Module,
+    bias: OptTensor = None,
+) -> Tensor:
+    """
+    Dense bipolar soft-tropical self-attention (fp32 LSE) with all-masked row guard.
+        h:       [B_seq, n, d]
+        mask_2d: [B_seq, n, n] bool (True = forbidden)
+        tau:     [1, H, 1, 1]
+        pol:     [1, H, 1, 1] (+1 for max-plus, -1 for min-plus)
+    Returns attention delta [B_seq, n, d] (0 on completely masked query rows).
+    """
+    B_seq, n, d = h.shape
+    H = pol.size(1)
+    d_h = d // H
+
+    Q = W_q(h).view(B_seq, n, H, d_h).permute(0, 2, 1, 3).contiguous()
+    K = W_k(h).view(B_seq, n, H, d_h).permute(0, 2, 1, 3).contiguous()
+    V = W_v(h).view(B_seq, n, H, d_h).permute(0, 2, 1, 3).contiguous()
+
+    s = lse_fp32(Q[:, :, :, None, :] + K[:, :, None, :, :], tau.unsqueeze(-1), dim=-1)  # [B_seq, H, n, n]
+    if bias is not None:
+        s = s + bias
+
+    row_all_masked = mask_2d.all(dim=-1)  # [B_seq, n]
+    safe_mask = mask_2d & (~row_all_masked.unsqueeze(-1))
+
+    pol5 = pol.unsqueeze(-1)
+    z = pol5 * (s.unsqueeze(-1) + V[:, :, None, :, :])  # [B_seq, H, n, n, d_h]
+    z = z.masked_fill(safe_mask[:, None, :, :, None], float('-inf'))
+
+    o = pol * lse_fp32(z, tau.unsqueeze(-1), dim=3)  # [B_seq, H, n, d_h]
+    o = o.masked_fill(row_all_masked[:, None, :, None], 0.0)
+    out = W_o(o.permute(0, 2, 1, 3).contiguous().view(B_seq, n, d))
+    return out.masked_fill(row_all_masked.unsqueeze(-1), 0.0)
+
+
+def softmax_self_attn_masked(
+    h: Tensor,
+    mask_2d: Tensor,
+    n_heads: int,
+    W_q: nn.Module,
+    W_k: nn.Module,
+    W_v: nn.Module,
+    W_o: nn.Module,
+) -> Tensor:
+    """Standard multi-head softmax self-attention with all-masked row guard."""
+    B_seq, n, d = h.shape
+    d_h = d // n_heads
+
+    Q = W_q(h).view(B_seq, n, n_heads, d_h).permute(0, 2, 1, 3).contiguous()
+    K = W_k(h).view(B_seq, n, n_heads, d_h).permute(0, 2, 1, 3).contiguous()
+    V = W_v(h).view(B_seq, n, n_heads, d_h).permute(0, 2, 1, 3).contiguous()
+
+    row_all_masked = mask_2d.all(dim=-1)  # [B_seq, n]
+    safe_mask = mask_2d & (~row_all_masked.unsqueeze(-1))
+
+    scores = torch.matmul(Q, K.transpose(-2, -1)) / math.sqrt(d_h)
+    scores = scores.masked_fill(safe_mask[:, None, :, :], float('-inf'))
+    attn = F.softmax(scores, dim=-1)
+    attn = attn.masked_fill(row_all_masked[:, None, :, None], 0.0)
+
+    o = torch.matmul(attn, V)
+    out = W_o(o.permute(0, 2, 1, 3).contiguous().view(B_seq, n, d))
+    return out.masked_fill(row_all_masked.unsqueeze(-1), 0.0)
+
+
+class _AxialAxisAttn(nn.Module):
+    def __init__(self, d_model: int, n_heads: int = 4, attn_type: str = 'trop'):
+        super().__init__()
+        assert d_model % n_heads == 0
+        self.d_model = d_model
+        self.n_heads = n_heads
+        self.attn_type = attn_type
+
+        self.W_q = nn.Linear(d_model, d_model, bias=False)
+        self.W_k = nn.Linear(d_model, d_model, bias=False)
+        self.W_v = nn.Linear(d_model, d_model, bias=False)
+        self.W_o = nn.Linear(d_model, d_model, bias=False)
+
+        pol = make_head_polarity(n_heads, 'both')
+        self.register_buffer('pol', pol.view(1, n_heads, 1, 1))
+        self.register_buffer('tau_mult', make_head_tau_mult(n_heads).view(1, n_heads, 1, 1))
+        self.register_buffer('base_tau', torch.tensor(1.0, dtype=torch.float32))
+
+    def set_tau(self, tau: float):
+        self.base_tau.fill_(float(tau))
+
+    def forward(self, h: Tensor, mask_1d: Tensor) -> Tensor:
+        # mask_1d: [B_seq, n] bool (True = infeasible pair)
+        mask_2d = mask_1d[:, :, None] | mask_1d[:, None, :]
+        if self.attn_type == 'trop':
+            tau = (self.base_tau.to(h.device) * self.tau_mult.to(h.device)).clamp_min(1e-6)
+            pol = self.pol.to(h.device)
+            return trop_self_attn(h, mask_2d, tau, pol, self.W_q, self.W_k, self.W_v, self.W_o)
+        return softmax_self_attn_masked(h, mask_2d, self.n_heads, self.W_q, self.W_k, self.W_v, self.W_o)
+
+
+class AxialPairBlock(nn.Module):
+    """
+    F4: Axial pair attention over [B, J, M, d_c] before decision head:
+        Z = in_proj(pair_input)
+        Row axis [B*J, M, d_c]: Pre-RMSNorm -> Attn(H=4) -> residual -> Pre-RMSNorm -> SwiGLU(2) -> residual
+        Col axis [B*M, J, d_c]: Pre-RMSNorm -> Attn(H=4) -> residual -> Pre-RMSNorm -> SwiGLU(2) -> residual
+        Returns RMSNorm(Z') of shape [B, J, M, d_c].
+    """
+    def __init__(self, in_dim: int, axial_dim: int = 32, n_heads: int = 4, axial_type: str = 'trop'):
+        super().__init__()
+        assert axial_dim % n_heads == 0, "axial_dim must be divisible by 4"
+        self.axial_dim = axial_dim
+        self.in_proj = nn.Linear(in_dim, axial_dim)
+
+        self.norm_row_attn = RMSNorm(axial_dim)
+        self.row_attn = _AxialAxisAttn(axial_dim, n_heads=n_heads, attn_type=axial_type)
+        self.norm_row_ffn = RMSNorm(axial_dim)
+        self.row_ffn = SwiGLU(axial_dim, ff_mult=2)
+
+        self.norm_col_attn = RMSNorm(axial_dim)
+        self.col_attn = _AxialAxisAttn(axial_dim, n_heads=n_heads, attn_type=axial_type)
+        self.norm_col_ffn = RMSNorm(axial_dim)
+        self.col_ffn = SwiGLU(axial_dim, ff_mult=2)
+
+        self.norm_out = RMSNorm(axial_dim)
+
+    def set_tau(self, tau: float):
+        self.row_attn.set_tau(tau)
+        self.col_attn.set_tau(tau)
+
+    def forward(self, pair_feat: Tensor, dynamic_pair_mask: Tensor) -> Tensor:
+        # pair_feat: [B, J, M, in_dim], dynamic_pair_mask: [B, J, M] (True = invalid)
+        B, J, M, _ = pair_feat.shape
+        dc = self.axial_dim
+        mask = dynamic_pair_mask.bool()
+
+        z = self.in_proj(pair_feat)  # [B, J, M, dc]
+
+        # Row attention across machines m for each (b, j)
+        z_row = z.reshape(B * J, M, dc)
+        m_row = mask.reshape(B * J, M)
+        z_row = z_row + self.row_attn(self.norm_row_attn(z_row), m_row)
+        z_row = z_row + self.row_ffn(self.norm_row_ffn(z_row))
+        z = z_row.reshape(B, J, M, dc)
+
+        # Column attention across jobs j for each (b, m)
+        z_col = z.permute(0, 2, 1, 3).contiguous().reshape(B * M, J, dc)
+        m_col = mask.permute(0, 2, 1).contiguous().reshape(B * M, J)
+        z_col = z_col + self.col_attn(self.norm_col_attn(z_col), m_col)
+        z_col = z_col + self.col_ffn(self.norm_col_ffn(z_col))
+        z = z_col.reshape(B, M, J, dc).permute(0, 2, 1, 3).contiguous()
+
+        return self.norm_out(z)

@@ -5,7 +5,7 @@ import torch.nn.functional as F
 from common_utils import graph_generator
 from model.attention_layer import MixedCrossAttention, EdgeUpdater, \
     MultiheadSelfAttention_for_OP_withRoPE, MultiheadSelfAttention_for_MC, \
-    TropCrossAttention, TropSelfAttention_OP, TropSelfAttention_MC, lse_fp32
+    TropCrossAttention, TropSelfAttention_OP, TropSelfAttention_MC, AxialPairBlock, lse_fp32
 from model.sub_layers import MLP, RMSNorm, SwiGLU
 
 
@@ -235,8 +235,24 @@ class ScheduleFormer(nn.Module):
         self.mc_norm = RMSNorm(self.hidden_dim)
 
         self.use_regret = bool(getattr(config, 'use_regret', False))
+        self.use_axial = bool(getattr(config, 'use_axial', False))
+        self.axial_type = getattr(config, 'axial_type', 'trop')
+        self.axial_dim = int(getattr(config, 'axial_dim', 32))
+
+        base_head_dim = self.hidden_dim * 2 + self.pair_input_dim + (2 if self.use_regret else 0)
+        if self.use_axial:
+            self.axial_block = AxialPairBlock(
+                in_dim=base_head_dim,
+                axial_dim=self.axial_dim,
+                n_heads=4,
+                axial_type=self.axial_type,
+            ).to(device)
+            actor_in_dim = base_head_dim + self.axial_dim
+        else:
+            self.axial_block = None
+            actor_in_dim = base_head_dim
+
         self.head_type = getattr(config, 'head_type', 'mlp')
-        actor_in_dim = self.hidden_dim * 2 + self.pair_input_dim + (2 if self.use_regret else 0)
         if self.head_type == 'rational':
             self.actor = RationalTropHead(actor_in_dim, config.hidden_dim_actor).to(device)
         else:
@@ -253,6 +269,8 @@ class ScheduleFormer(nn.Module):
         for blk in self.feature_exact.mc_self_attention_blocks:
             if hasattr(blk, 'set_tau'):
                 blk.set_tau(tau)
+        if self.axial_block is not None:
+            self.axial_block.set_tau(tau)
         if hasattr(self.actor, 'set_tau'):
             self.actor.set_tau(tau)
 
@@ -287,6 +305,12 @@ class ScheduleFormer(nn.Module):
             )
         else:
             candidate_feature = torch.cat((Fea_j_JC_serialized, Fea_m_serialized, Fea_e_serialized), dim=-1)
+
+        if self.axial_block is not None:
+            pair_grid = candidate_feature.view(sz_b, J, M, -1)
+            z_axial = self.axial_block(pair_grid, dynamic_pair_mask).reshape(sz_b, M * J, self.axial_dim)
+            candidate_feature = torch.cat((candidate_feature, z_axial), dim=-1)
+
         candidate_scores = self.actor(candidate_feature)
         candidate_scores = candidate_scores.squeeze(-1)
         # masking incompatible op-mch pairs
