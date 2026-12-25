@@ -131,5 +131,7 @@ parser.add_argument('--axial_type', type=str, default='trop', choices=['trop', '
                     help='Attention type inside F4 axial block (trop or softmax)')
 parser.add_argument('--axial_dim', type=int, default=32,
                     help='Hidden dimension of F4 axial attention block')
+parser.add_argument('--axial_layers', type=int, default=1,
+                    help='Number of Row->Col passes in F4 axial attention block (default 1)')
 
 configs, _ = parser.parse_known_args()

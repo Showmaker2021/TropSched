@@ -923,18 +923,77 @@ class _AxialAxisAttn(nn.Module):
         return softmax_self_attn_masked(h, mask_2d, self.n_heads, self.W_q, self.W_k, self.W_v, self.W_o)
 
 
+def _run_axial_stage(
+    z: Tensor,
+    mask: Tensor,
+    norm_row_attn: RMSNorm,
+    row_attn: _AxialAxisAttn,
+    norm_row_ffn: RMSNorm,
+    row_ffn: SwiGLU,
+    norm_col_attn: RMSNorm,
+    col_attn: _AxialAxisAttn,
+    norm_col_ffn: RMSNorm,
+    col_ffn: SwiGLU,
+) -> Tensor:
+    """Execute one Row (machine) + Col (job) axial attention pass on z [B, J, M, dc]."""
+    B, J, M, dc = z.shape
+
+    z_row = z.reshape(B * J, M, dc)
+    m_row = mask.reshape(B * J, M)
+    z_row = z_row + row_attn(norm_row_attn(z_row), m_row)
+    z_row = z_row + row_ffn(norm_row_ffn(z_row))
+    z = z_row.reshape(B, J, M, dc)
+
+    z_col = z.permute(0, 2, 1, 3).contiguous().reshape(B * M, J, dc)
+    m_col = mask.permute(0, 2, 1).contiguous().reshape(B * M, J)
+    z_col = z_col + col_attn(norm_col_attn(z_col), m_col)
+    z_col = z_col + col_ffn(norm_col_ffn(z_col))
+    return z_col.reshape(B, M, J, dc).permute(0, 2, 1, 3).contiguous()
+
+
+class _AxialStage(nn.Module):
+    """Additional Row -> Col axial attention pass for axial_layers > 1."""
+
+    def __init__(self, axial_dim: int, n_heads: int = 4, axial_type: str = 'trop'):
+        super().__init__()
+        self.norm_row_attn = RMSNorm(axial_dim)
+        self.row_attn = _AxialAxisAttn(axial_dim, n_heads=n_heads, attn_type=axial_type)
+        self.norm_row_ffn = RMSNorm(axial_dim)
+        self.row_ffn = SwiGLU(axial_dim, ff_mult=2)
+
+        self.norm_col_attn = RMSNorm(axial_dim)
+        self.col_attn = _AxialAxisAttn(axial_dim, n_heads=n_heads, attn_type=axial_type)
+        self.norm_col_ffn = RMSNorm(axial_dim)
+        self.col_ffn = SwiGLU(axial_dim, ff_mult=2)
+
+    def set_tau(self, tau: float):
+        self.row_attn.set_tau(tau)
+        self.col_attn.set_tau(tau)
+
+    def forward(self, z: Tensor, mask: Tensor) -> Tensor:
+        return _run_axial_stage(
+            z, mask,
+            self.norm_row_attn, self.row_attn, self.norm_row_ffn, self.row_ffn,
+            self.norm_col_attn, self.col_attn, self.norm_col_ffn, self.col_ffn,
+        )
+
+
 class AxialPairBlock(nn.Module):
     """
     F4: Axial pair attention over [B, J, M, d_c] before decision head:
         Z = in_proj(pair_input)
-        Row axis [B*J, M, d_c]: Pre-RMSNorm -> Attn(H=4) -> residual -> Pre-RMSNorm -> SwiGLU(2) -> residual
-        Col axis [B*M, J, d_c]: Pre-RMSNorm -> Attn(H=4) -> residual -> Pre-RMSNorm -> SwiGLU(2) -> residual
+        Repeat axial_layers times:
+          Row axis [B*J, M, d_c]: Pre-RMSNorm -> Attn(H=4) -> residual -> Pre-RMSNorm -> SwiGLU(2) -> residual
+          Col axis [B*M, J, d_c]: Pre-RMSNorm -> Attn(H=4) -> residual -> Pre-RMSNorm -> SwiGLU(2) -> residual
         Returns RMSNorm(Z') of shape [B, J, M, d_c].
     """
-    def __init__(self, in_dim: int, axial_dim: int = 32, n_heads: int = 4, axial_type: str = 'trop'):
+    def __init__(self, in_dim: int, axial_dim: int = 32, n_heads: int = 4,
+                 axial_type: str = 'trop', axial_layers: int = 1):
         super().__init__()
         assert axial_dim % n_heads == 0, "axial_dim must be divisible by 4"
+        assert axial_layers >= 1, "axial_layers must be >= 1"
         self.axial_dim = axial_dim
+        self.axial_layers = axial_layers
         self.in_proj = nn.Linear(in_dim, axial_dim)
 
         self.norm_row_attn = RMSNorm(axial_dim)
@@ -947,32 +1006,30 @@ class AxialPairBlock(nn.Module):
         self.norm_col_ffn = RMSNorm(axial_dim)
         self.col_ffn = SwiGLU(axial_dim, ff_mult=2)
 
+        self.extra_layers = nn.ModuleList(
+            [_AxialStage(axial_dim, n_heads=n_heads, axial_type=axial_type)
+             for _ in range(axial_layers - 1)]
+        )
+
         self.norm_out = RMSNorm(axial_dim)
 
     def set_tau(self, tau: float):
         self.row_attn.set_tau(tau)
         self.col_attn.set_tau(tau)
+        for stage in self.extra_layers:
+            stage.set_tau(tau)
 
     def forward(self, pair_feat: Tensor, dynamic_pair_mask: Tensor) -> Tensor:
         # pair_feat: [B, J, M, in_dim], dynamic_pair_mask: [B, J, M] (True = invalid)
-        B, J, M, _ = pair_feat.shape
-        dc = self.axial_dim
         mask = dynamic_pair_mask.bool()
-
         z = self.in_proj(pair_feat)  # [B, J, M, dc]
 
-        # Row attention across machines m for each (b, j)
-        z_row = z.reshape(B * J, M, dc)
-        m_row = mask.reshape(B * J, M)
-        z_row = z_row + self.row_attn(self.norm_row_attn(z_row), m_row)
-        z_row = z_row + self.row_ffn(self.norm_row_ffn(z_row))
-        z = z_row.reshape(B, J, M, dc)
-
-        # Column attention across jobs j for each (b, m)
-        z_col = z.permute(0, 2, 1, 3).contiguous().reshape(B * M, J, dc)
-        m_col = mask.permute(0, 2, 1).contiguous().reshape(B * M, J)
-        z_col = z_col + self.col_attn(self.norm_col_attn(z_col), m_col)
-        z_col = z_col + self.col_ffn(self.norm_col_ffn(z_col))
-        z = z_col.reshape(B, M, J, dc).permute(0, 2, 1, 3).contiguous()
+        z = _run_axial_stage(
+            z, mask,
+            self.norm_row_attn, self.row_attn, self.norm_row_ffn, self.row_ffn,
+            self.norm_col_attn, self.col_attn, self.norm_col_ffn, self.col_ffn,
+        )
+        for stage in self.extra_layers:
+            z = stage(z, mask)
 
         return self.norm_out(z)

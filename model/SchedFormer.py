@@ -238,6 +238,7 @@ class ScheduleFormer(nn.Module):
         self.use_axial = bool(getattr(config, 'use_axial', False))
         self.axial_type = getattr(config, 'axial_type', 'trop')
         self.axial_dim = int(getattr(config, 'axial_dim', 32))
+        self.axial_layers = int(getattr(config, 'axial_layers', 1))
 
         base_head_dim = self.hidden_dim * 2 + self.pair_input_dim + (2 if self.use_regret else 0)
         if self.use_axial:
@@ -246,6 +247,7 @@ class ScheduleFormer(nn.Module):
                 axial_dim=self.axial_dim,
                 n_heads=4,
                 axial_type=self.axial_type,
+                axial_layers=self.axial_layers,
             ).to(device)
             actor_in_dim = base_head_dim + self.axial_dim
         else:
